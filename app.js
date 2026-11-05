@@ -395,7 +395,10 @@ function sessionSecondsBetween(a, b, filter) {
   return sec;
 }
 
-const isQuestSession = (s) => { const t = taskById(s.taskId); return !!(t && t.questId); };
+/* what the headline counts: quest-linked time, plus instant-focus sessions even before
+   they are linked - sitting down to focus is the point, the label can come later */
+const countsInHero = (t) => !!(t && (t.questId || t.adhoc));
+const isQuestSession = (s) => countsInHero(taskById(s.taskId));
 
 function questSecondsBetween(a, b) { return sessionSecondsBetween(a, b, isQuestSession); }
 
@@ -501,7 +504,7 @@ function weeklyQuestSeconds(weekStart) { return questSecondsBetween(weekStart, w
 function questSecondsByDay(from, to, questId = null) {
   const family = questId ? new Set(questFamily(questId)) : null;
   const questTasks = new Set(
-    db.tasks.filter((t) => (family ? family.has(t.questId) : !!t.questId)).map((t) => t.id)
+    db.tasks.filter((t) => (family ? family.has(t.questId) : countsInHero(t))).map((t) => t.id)
   );
   const map = new Map();
   for (const s of db.sessions) {
@@ -813,7 +816,7 @@ function renderHeader() {
   const weeks = lastNWeeks(8);
   // a running timer on a quest task counts live - watch the number grow
   // the checkpointed part already sits in db.sessions - only add what is not saved yet
-  const liveSec = ui.focus && ui.focus.segStart && taskById(ui.focus.taskId)?.questId
+  const liveSec = ui.focus && ui.focus.segStart && countsInHero(taskById(ui.focus.taskId))
     ? (Date.now() - (ui.focus.checkpointEnd || ui.focus.segStart)) / 1000 : 0;
   const cur = weeks[weeks.length - 1].seconds + liveSec;
   const prev = weeks[weeks.length - 2].seconds;
@@ -3745,6 +3748,30 @@ function offGridSeconds(dayA) {
   }, 0);
 }
 
+/* logged seconds of a group of sittings once its edges are pulled to a..b - gaps stay gaps,
+   pulling an edge outwards stretches the outer sitting */
+function groupSecondsWithin(list, a, b) {
+  return list.reduce((acc, x, i) => {
+    const s = i === 0 ? Math.min(x.start, a) : x.start;
+    const e = i === list.length - 1 ? Math.max(x.end, b) : x.end;
+    return acc + Math.max(0, Math.min(e, b) - Math.max(s, a)) / 1000;
+  }, 0);
+}
+
+/* the same, written to the data: sittings outside a..b go, the ones on the edge are cut */
+function fitGroup(list, a, b) {
+  const first = list[0], last = list[list.length - 1];
+  if (a < first.start) first.start = a;
+  if (b > last.end) last.end = b;
+  const gone = new Set();
+  for (const x of list) {
+    if (x.end <= a || x.start >= b) { gone.add(x.id); continue; }
+    x.start = Math.max(x.start, a);
+    x.end = Math.min(x.end, b);
+  }
+  if (gone.size) db.sessions = db.sessions.filter((x) => !gone.has(x.id));
+}
+
 /* the sessions behind a rendered block, in order */
 function sessionsOfEl(el) {
   const ids = (el.dataset.sids || "").split(",").filter(Boolean);
@@ -4252,18 +4279,21 @@ function setupTimelineInteraction(grid) {
       op.el.classList.add("manipulating");
       $(".tl-block-time", op.el).textContent = `${fmtClock(ns)}-${fmtClock(ns + dur)} · ${fmtHours(dur / 1000)}`;
     } else if (op.kind === "resize-top") {
+      // the edge may travel across every sitting of the group, not just the first
+      const end = op.list[op.list.length - 1].end;
       let ns = snap5(tlTime(y));
-      ns = Math.min(ns, op.s.end - 5 * 60000);
+      ns = Math.min(ns, end - 5 * 60000);
       op.pendStart = ns;
       op.el.style.top = tlY(ns) + "px";
-      op.el.style.height = tlY(op.s.end) - tlY(ns) + "px";
-      $(".tl-block-time", op.el).textContent = `${fmtClock(ns)}-${fmtClock(op.s.end)} · ${fmtHours((op.s.end - ns) / 1000)}`;
+      op.el.style.height = tlY(end) - tlY(ns) + "px";
+      $(".tl-block-time", op.el).textContent = `${fmtClock(ns)}-${fmtClock(end)} · ${fmtHours(groupSecondsWithin(op.list, ns, end))}`;
     } else if (op.kind === "resize-bottom") {
+      const start = op.list[0].start;
       let ne = snap5(tlTime(y));
-      ne = Math.max(ne, op.s.start + 5 * 60000);
+      ne = Math.max(ne, start + 5 * 60000);
       op.pendEnd = ne;
-      op.el.style.height = tlY(ne) - tlY(op.s.start) + "px";
-      $(".tl-block-time", op.el).textContent = `${fmtClock(op.s.start)}-${fmtClock(ne)} · ${fmtHours((ne - op.s.start) / 1000)}`;
+      op.el.style.height = tlY(ne) - tlY(start) + "px";
+      $(".tl-block-time", op.el).textContent = `${fmtClock(start)}-${fmtClock(ne)} · ${fmtHours(groupSecondsWithin(op.list, start, ne))}`;
     } else if (op.kind === "fb-move") {
       const dur = op.b.end - op.b.start;
       const dayA = tlDay();
@@ -4323,9 +4353,9 @@ function setupTimelineInteraction(grid) {
       o.origins.forEach(({ x, start, end }) => { x.start = start + delta; x.end = end + delta; });
       save("Move logged block"); renderAll();
     } else if (o.kind === "resize-top" && o.moved && o.pendStart != null) {
-      o.s.start = o.pendStart; save("Resize logged block"); renderAll();
+      fitGroup(o.list, o.pendStart, o.list[o.list.length - 1].end); save("Resize logged block"); renderAll();
     } else if (o.kind === "resize-bottom" && o.moved && o.pendEnd != null) {
-      o.s.end = o.pendEnd; save("Resize logged block"); renderAll();
+      fitGroup(o.list, o.list[0].start, o.pendEnd); save("Resize logged block"); renderAll();
     } else if (o.kind === "move" && !o.moved) {
       showTlEditForm(grid, o.el, o.list);
     } else if (o.kind === "fb-move") {
