@@ -272,6 +272,7 @@ function normalizeDb(d) {
   if (!d.reviews) d.reviews = [];
   if (!d.metrics) d.metrics = [];
   if (!d.weekGoals) d.weekGoals = [];
+  if (!d.dayReviews) d.dayReviews = [];
 }
 
 // a daily planner carries unfinished intent forward
@@ -2775,6 +2776,7 @@ function maybeShowReview() {
 function closeReview() {
   const el = $("#review-overlay");
   if (!el) return;
+  el._release?.();
   el.classList.add("leaving");
   setTimeout(() => el.remove(), 380);
 }
@@ -2965,11 +2967,409 @@ function openReview(weekStart, isPreview = false) {
   render();
 
   const onKey = (e) => {
-    if (e.key === "Escape") { e.stopPropagation(); closeReview(); document.removeEventListener("keydown", onKey, true); }
+    if (e.key === "Escape") { e.stopPropagation(); closeReview(); }
     else e.stopPropagation();
   };
   document.addEventListener("keydown", onKey, true);
+  overlay._release = () => document.removeEventListener("keydown", onKey, true);
   overlay.addEventListener("pointerdown", (e) => { if (e.target === overlay && isPreview) closeReview(); });
+}
+
+/* ============================================================
+   DAILY REVIEW - closing the day at 22:00, then every day side by side
+   ============================================================ */
+// Built to be kept, not admired: under a minute, same three questions every night, facts
+// before feelings (the numbers are on screen before the day gets its rating), and the only
+// yardstick is your own past. The payoff comes right after - where tonight stands among
+// your days, and once there are enough of them, what your good days have in common.
+
+const DAY_REVIEW_HOUR = 22;
+const DAY_REVIEW_UNTIL = 4;            // after midnight, last night's review is still open
+const DAY_REVIEW_SNOOZE = 30 * 60000;
+const SOCIAL_CHIPS = [0, 15, 30, 45, 60, 90, 120, 180, 240];
+const dayReviewId = (date) => "day-" + date;   // one per date, so two devices merge instead of doubling
+
+const dayReviews = () => db.dayReviews || [];
+const dayReviewFor = (date) => dayReviews().find((r) => r.date === date) || null;
+const fmtMin = (m) => (m >= 60 ? `${+(m / 60).toFixed(1)}h` : `${m}m`);
+
+/* the objective part - computed from the sessions, so a later correction shows up here too */
+function dayStats(date) {
+  const a = dateFromYmd(date), b = a + DAY;
+  const habits = db.habits || [];
+  const focusOf = (d) => questSecondsBetween(d, d + DAY);
+  const prev = [];
+  for (let i = 1; i <= 7; i++) prev.push(focusOf(a - i * DAY));
+  return {
+    focusSec: focusOf(a),
+    totalSec: sessionSecondsBetween(a, b),
+    tasksDone: db.tasks.filter((t) => t.done && isListed(t) && t.date === date).length,
+    habitsHit: habits.filter((h) => h.checks?.[date]).length,
+    habitsAll: habits.length,
+    blocks: blocksFor(date).length,
+    avg7: prev.reduce((s, x) => s + x, 0) / 7,
+  };
+}
+
+/* the day that is waiting for its review, if any */
+function dueDayReview() {
+  const now = new Date();
+  const h = now.getHours();
+  let day = null;
+  if (h >= DAY_REVIEW_HOUR) day = ymd(now);
+  else if (h < DAY_REVIEW_UNTIL) day = ymd(Date.now() - DAY);
+  if (!day || dayReviewFor(day)) return null;
+  return day;
+}
+
+function maybeShowDayReview() {
+  if (db.settings?.dayReview === false) return;
+  if (Date.now() < (ui.dayReviewSnoozed || 0)) return;
+  // never on top of something else - and never in the middle of a running timer
+  if ($("#dayreview-overlay, #review-overlay, #priming-overlay, .confirm-overlay")) return;
+  if (ui.focus) return;
+  const day = dueDayReview();
+  if (day) openDayReview(day);
+}
+
+function closeDayReview() {
+  const el = $("#dayreview-overlay");
+  if (!el) return;
+  el._release?.();
+  el.classList.add("leaving");
+  setTimeout(() => el.remove(), 380);
+}
+
+/* consecutive nights reviewed, ending with the latest one */
+function dayReviewStreak() {
+  const set = new Set(dayReviews().map((r) => r.date));
+  let d = dateFromYmd(ymd(Date.now()));
+  if (!set.has(ymd(d))) d -= DAY;
+  let n = 0;
+  while (set.has(ymd(d))) { n++; d -= DAY; }
+  return n;
+}
+
+/* what the good days share - only said once there are enough days to say it */
+function dayInsight() {
+  const rows = dayReviews().map((r) => ({ r, s: dayStats(r.date) }));
+  if (rows.length < 5) return null;
+  const good = rows.filter((x) => x.r.rating >= 8), weak = rows.filter((x) => x.r.rating <= 5);
+  if (!good.length || !weak.length) return null;
+  const avg = (xs, f) => xs.reduce((s, x) => s + f(x), 0) / xs.length;
+  return {
+    goodFocus: avg(good, (x) => x.s.focusSec), goodSocial: avg(good, (x) => x.r.socialMin),
+    weakFocus: avg(weak, (x) => x.s.focusSec), weakSocial: avg(weak, (x) => x.r.socialMin),
+    nGood: good.length, nWeak: weak.length,
+  };
+}
+
+function insightHtml(ins) {
+  if (!ins) return "";
+  return `<div class="dr-insight">
+    <div class="dr-insight-head">What your good days have in common</div>
+    <div class="dr-insight-row"><span>Rated 8 or more <i>${ins.nGood} days</i></span>
+      <b>${fmtHours(ins.goodFocus)} focus</b><b class="soc">${fmtMin(Math.round(ins.goodSocial))} social</b></div>
+    <div class="dr-insight-row"><span>Rated 5 or less <i>${ins.nWeak} days</i></span>
+      <b>${fmtHours(ins.weakFocus)} focus</b><b class="soc">${fmtMin(Math.round(ins.weakSocial))} social</b></div>
+  </div>`;
+}
+
+/* three questions, then where tonight stands */
+function openDayReview(date) {
+  if ($("#dayreview-overlay")) return;
+  const st = dayStats(date);
+  const prior = dayReviewFor(date);
+  const draft = {
+    socialMin: prior ? prior.socialMin : null,
+    rating: prior ? prior.rating : null,
+    note: prior ? prior.note || "" : "",
+  };
+  let step = 1;
+  const isToday = date === ymd(Date.now());
+
+  const overlay = document.createElement("div");
+  overlay.id = "dayreview-overlay";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+  overlay.setAttribute("aria-label", "Daily review");
+  overlay.innerHTML = `<div class="rv-sheet dr-sheet"><div class="rv-body" id="dr-body"></div></div>`;
+  document.body.appendChild(overlay);
+  const label = isToday ? "Tonight" : fmtDayLabel(dateFromYmd(date));
+
+  const later = () => { ui.dayReviewSnoozed = Date.now() + DAY_REVIEW_SNOOZE; closeDayReview(); };
+
+  function render() {
+    const body = $("#dr-body", overlay);
+    const dots = [1, 2, 3].map((n) =>
+      `<span class="rv-dot ${n === step ? "on" : ""} ${n < step ? "past" : ""}"></span>`).join("");
+
+    if (step === 1) {
+      const diff = st.focusSec - st.avg7;
+      body.innerHTML = `
+        <div class="rv-top">
+          <div class="rv-eyebrow">Daily review · ${esc(label)}</div>
+          <h2 class="rv-title">The day, in numbers</h2>
+        </div>
+        <div class="dr-hero">
+          <b>${(st.focusSec / 3600).toFixed(1)}<span>h</span></b>
+          <div>
+            <div class="dr-hero-label">focused</div>
+            <div class="dr-hero-cmp ${diff >= 0 ? "up" : "down"}">${diff >= 0 ? "▲" : "▼"} ${fmtHours(Math.abs(diff))} vs your 7-day average</div>
+          </div>
+        </div>
+        <div class="rv-stats">
+          <div class="rv-stat"><b>${st.tasksDone}</b><span>tasks finished</span></div>
+          <div class="rv-stat"><b>${st.habitsAll ? `${st.habitsHit}/${st.habitsAll}` : "-"}</b><span>habits kept</span></div>
+          <div class="rv-stat"><b>${st.blocks}</b><span>blocks planned</span></div>
+        </div>
+        ${st.totalSec - st.focusSec > 60 ? `<div class="dr-aside">Plus ${fmtHours(st.totalSec - st.focusSec)} logged on other things.</div>` : ""}
+        <div class="rv-nav">
+          <span class="rv-dots">${dots}</span>
+          <button class="form-btn ghost" id="dr-later">Later</button>
+          <button class="form-btn" id="dr-next">Next</button>
+        </div>`;
+      $("#dr-later", body).addEventListener("click", later);
+      $("#dr-next", body).addEventListener("click", () => { step = 2; render(); });
+
+    } else if (step === 2) {
+      body.innerHTML = `
+        <div class="rv-top">
+          <div class="rv-eyebrow">Step 2</div>
+          <h2 class="rv-title">Time on social media</h2>
+          <p class="rv-lede">Feeds, videos, scrolling - all of it. Your phone's screen time knows the real number.</p>
+        </div>
+        <div class="dr-chips">
+          ${SOCIAL_CHIPS.map((m) => `<button class="dr-chip ${draft.socialMin === m ? "on" : ""}" data-m="${m}">${m === 0 ? "none" : fmtMin(m) + (m === 240 ? "+" : "")}</button>`).join("")}
+        </div>
+        <div class="dr-exact">
+          <input type="number" id="dr-min" min="0" max="1440" step="5" inputmode="numeric"
+                 value="${draft.socialMin ?? ""}" placeholder="or exact" aria-label="Minutes on social media"/>
+          <span>minutes</span>
+        </div>
+        ${draft.socialMin != null ? `<div class="dr-trade">
+          <span class="dr-trade-bar"><i class="f" style="flex:${Math.max(1, st.focusSec / 60)}"></i><i class="s" style="flex:${Math.max(1, draft.socialMin)}"></i></span>
+          <span><b>${fmtHours(st.focusSec)}</b> focus · <b class="soc">${fmtMin(draft.socialMin)}</b> social</span>
+        </div>` : ""}
+        <div class="rv-nav">
+          <span class="rv-dots">${dots}</span>
+          <button class="form-btn ghost" id="dr-back">Back</button>
+          <button class="form-btn" id="dr-next" ${draft.socialMin == null ? "disabled" : ""}>Next</button>
+        </div>`;
+      $$(".dr-chip", body).forEach((b) => b.addEventListener("click", () => { draft.socialMin = +b.dataset.m; render(); }));
+      const inp = $("#dr-min", body);
+      inp.addEventListener("change", () => {
+        const v = Math.round(+inp.value);
+        draft.socialMin = inp.value === "" || !Number.isFinite(v) ? null : clamp(v, 0, 1440);
+        render();
+      });
+      $("#dr-back", body).addEventListener("click", () => { step = 1; render(); });
+      $("#dr-next", body).addEventListener("click", () => { if (draft.socialMin != null) { step = 3; render(); } });
+
+    } else if (step === 3) {
+      body.innerHTML = `
+        <div class="rv-top">
+          <div class="rv-eyebrow">Step 3</div>
+          <h2 class="rv-title">How was the day?</h2>
+          <p class="rv-lede">Your own verdict, all things considered. There is no wrong number.</p>
+        </div>
+        <div class="dr-rating">
+          ${Array.from({ length: 10 }, (_, i) => i + 1).map((n) =>
+            `<button class="dr-rate ${draft.rating === n ? "on" : ""}" data-r="${n}" style="--rate:${rateColour(n)}">${n}</button>`).join("")}
+        </div>
+        <div class="dr-rating-ends"><span>rough</span><span>a great day</span></div>
+        <input type="text" id="dr-note" class="dr-note" maxlength="160" value="${esc(draft.note)}"
+               placeholder="One line for future you (optional)" autocomplete="off"/>
+        <div class="rv-nav">
+          <span class="rv-dots">${dots}</span>
+          <button class="form-btn ghost" id="dr-back">Back</button>
+          <button class="form-btn" id="dr-finish" ${draft.rating == null ? "disabled" : ""}>Close the day</button>
+        </div>`;
+      $$(".dr-rate", body).forEach((b) => b.addEventListener("click", () => {
+        draft.rating = +b.dataset.r;
+        draft.note = $("#dr-note", body).value;
+        render();
+      }));
+      $("#dr-note", body).addEventListener("input", (e) => { draft.note = e.target.value; });
+      $("#dr-back", body).addEventListener("click", () => { step = 2; render(); });
+      $("#dr-finish", body).addEventListener("click", finish);
+
+    } else {
+      // the payoff: tonight among all your days
+      const all = dayReviews();
+      const others = all.filter((r) => r.date !== date);
+      const avgOf = (xs, f) => (xs.length ? xs.reduce((s, x) => s + f(x), 0) / xs.length : null);
+      const avgRating = avgOf(others, (r) => r.rating);
+      const avgSocial = avgOf(others, (r) => r.socialMin);
+      const focusRank = 1 + all.filter((r) => r.date !== date && dayStats(r.date).focusSec > st.focusSec).length;
+      const streak = dayReviewStreak();
+      const cmp = (v, avg, fmt, lowerIsBetter = false) => {
+        if (avg == null) return `<i class="dr-cmp">first one</i>`;
+        const d = v - avg;
+        const better = lowerIsBetter ? d < 0 : d > 0;
+        return `<i class="dr-cmp ${Math.abs(d) < 1e-9 ? "" : better ? "up" : "down"}">${d >= 0 ? "▲" : "▼"} ${fmt(Math.abs(d))} vs average</i>`;
+      };
+      body.innerHTML = `
+        <div class="rv-top">
+          <div class="rv-eyebrow">${esc(label)} · closed</div>
+          <h2 class="rv-title">Where it stands among your days</h2>
+        </div>
+        <div class="rv-stats">
+          <div class="rv-stat"><b style="color:${rateColour(draft.rating)}">${draft.rating}</b><span>rating</span>
+            ${cmp(draft.rating, avgRating, (x) => x.toFixed(1))}</div>
+          <div class="rv-stat"><b>${fmtHours(st.focusSec)}</b><span>focus</span>
+            <i class="dr-cmp">${all.length > 1 ? `#${focusRank} of ${all.length} days` : "first one"}</i></div>
+          <div class="rv-stat"><b class="soc">${fmtMin(draft.socialMin)}</b><span>social media</span>
+            ${cmp(draft.socialMin, avgSocial, (x) => fmtMin(Math.round(x)), true)}</div>
+        </div>
+        ${dayChartSvg(14, date)}
+        ${insightHtml(dayInsight())}
+        ${streak > 1 ? `<div class="dr-aside">${streak} nights in a row looked back on.</div>` : ""}
+        <div class="rv-nav">
+          <span class="rv-dots"></span>
+          <button class="form-btn ghost" id="dr-all">Compare all days</button>
+          <button class="form-btn" id="dr-close">Good night</button>
+        </div>`;
+      $("#dr-close", body).addEventListener("click", closeDayReview);
+      $("#dr-all", body).addEventListener("click", () => { closeDayReview(); setView("days"); });
+    }
+  }
+
+  function finish() {
+    db.dayReviews = db.dayReviews || [];
+    const rec = {
+      id: dayReviewId(date), date, socialMin: draft.socialMin, rating: draft.rating,
+      note: draft.note.trim(), createdAt: prior?.createdAt || Date.now(),
+    };
+    const i = db.dayReviews.findIndex((r) => r.date === date);
+    if (i >= 0) db.dayReviews[i] = rec; else db.dayReviews.push(rec);
+    save(prior ? "Edit daily review" : "Daily review");
+    sfx.complete();
+    step = 4;
+    render();
+    renderAll();
+  }
+
+  render();
+
+  // the overlay owns the keyboard while it is open - released however it closes
+  const onKey = (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); if (step === 4) closeDayReview(); else later(); return; }
+    e.stopPropagation();   // inputs still type - stopping propagation cancels no default action
+    // Enter: the exact-minutes field commits, the note line closes the day
+    if (e.key === "Enter" && e.target.id === "dr-min") e.target.blur();
+    else if (e.key === "Enter" && e.target.id === "dr-note" && draft.rating != null) { e.preventDefault(); finish(); }
+  };
+  document.addEventListener("keydown", onKey, true);
+  overlay._release = () => document.removeEventListener("keydown", onKey, true);
+  overlay.addEventListener("pointerdown", (e) => { if (e.target === overlay && step === 4) closeDayReview(); });
+}
+
+/* 1 = muted red, 10 = gold-green - the colour carries the verdict at a glance */
+function rateColour(n) {
+  const stops = ["#d96c5a", "#d9925a", "#e2b34e", "#b9b85e", "#8fb573"];
+  return stops[Math.min(stops.length - 1, Math.floor(((n || 1) - 1) / 2))];
+}
+
+/* the last n days: focus as bars, social media as thin bars beside them, rating as dots */
+function dayChartSvg(n, mark = null) {
+  const today = dateFromYmd(ymd(Date.now()));
+  const days = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const d = ymd(today - i * DAY);
+    days.push({ d, focus: questSecondsBetween(dateFromYmd(d), dateFromYmd(d) + DAY) / 3600, r: dayReviewFor(d) });
+  }
+  const W = 560, H = 120, PAD = 18, step = (W - 8) / n;
+  const maxH = Math.max(4, ...days.map((x) => Math.max(x.focus, (x.r?.socialMin || 0) / 60)));
+  const y = (h) => H - PAD - (h / maxH) * (H - PAD - 22);
+  const ry = (r) => 10 + (10 - r) * ((H - PAD - 22) / 9);
+  let bars = "", dots = "", labels = "", line = [];
+  days.forEach((x, i) => {
+    const cx = 4 + i * step + step / 2;
+    const fh = H - PAD - y(x.focus);
+    bars += `<rect x="${cx - step * 0.3}" y="${y(x.focus)}" width="${step * 0.36}" height="${Math.max(0, fh)}" rx="2" fill="${x.d === mark ? "#f6cd6d" : "#e2b34e"}" opacity="${x.d === mark ? 1 : 0.7}"/>`;
+    if (x.r) {
+      const sh = H - PAD - y(x.r.socialMin / 60);
+      bars += `<rect x="${cx + step * 0.08}" y="${y(x.r.socialMin / 60)}" width="${step * 0.2}" height="${Math.max(0, sh)}" rx="1.5" fill="#d96c5a" opacity="0.55"/>`;
+      line.push(`${cx},${ry(x.r.rating)}`);
+      dots += `<circle cx="${cx}" cy="${ry(x.r.rating)}" r="${x.d === mark ? 4 : 3}" fill="${rateColour(x.r.rating)}" stroke="#1a1712" stroke-width="1.5"/>`;
+    }
+    if (i % 2 === (n - 1) % 2 || n <= 14) {
+      labels += `<text x="${cx}" y="${H - 4}" font-size="9" fill="#6f6656" text-anchor="middle">${+x.d.slice(8)}</text>`;
+    }
+  });
+  return `<div class="dr-chart">
+    <svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Focus hours, social media and rating for the last ${n} days">
+      ${bars}
+      ${line.length > 1 ? `<polyline points="${line.join(" ")}" fill="none" stroke="#a89d88" stroke-width="1" stroke-dasharray="3 3" opacity="0.6"/>` : ""}
+      ${dots}${labels}
+    </svg>
+    <div class="dr-legend"><span><i class="f"></i>focus</span><span><i class="s"></i>social media</span><span><i class="r"></i>rating</span></div>
+  </div>`;
+}
+
+/* every reviewed day, side by side */
+function renderDays() {
+  const view = $("#view");
+  const sort = ui.daysSort || "new";
+  const rows = dayReviews().map((r) => ({ r, s: dayStats(r.date) }));
+  const sorters = {
+    new: (a, b) => (a.r.date < b.r.date ? 1 : -1),
+    rating: (a, b) => b.r.rating - a.r.rating || (a.r.date < b.r.date ? 1 : -1),
+    focus: (a, b) => b.s.focusSec - a.s.focusSec,
+    social: (a, b) => a.r.socialMin - b.r.socialMin,
+  };
+  rows.sort(sorters[sort] || sorters.new);
+  const today = ymd(Date.now());
+  const todayDone = !!dayReviewFor(today);
+  const maxFocus = Math.max(3600, ...rows.map((x) => x.s.focusSec));
+  const maxSocial = Math.max(60, ...rows.map((x) => x.r.socialMin));
+  const avgOf = (xs, f) => (xs.length ? xs.reduce((s, x) => s + f(x), 0) / xs.length : 0);
+  const recent = rows.filter((x) => x.r.date > ymd(Date.now() - 7 * DAY));
+
+  view.innerHTML = `
+    <div class="view-inner">
+      <div class="view-head-row">
+        <div>
+          <h2 class="view-title">Daily review</h2>
+          <div class="view-sub">Every day you closed, compared with the others. Comes up by itself at 22:00.</div>
+        </div>
+        <button class="form-btn" id="dr-open">${todayDone ? "Edit tonight's review" : "Review today"}</button>
+      </div>
+
+      ${rows.length ? `
+      <div class="dr-summary">
+        <div class="rv-stat"><b>${avgOf(recent, (x) => x.r.rating).toFixed(1)}</b><span>avg rating, 7 days</span></div>
+        <div class="rv-stat"><b>${fmtHours(avgOf(recent, (x) => x.s.focusSec))}</b><span>avg focus, 7 days</span></div>
+        <div class="rv-stat"><b class="soc">${fmtMin(Math.round(avgOf(recent, (x) => x.r.socialMin)))}</b><span>avg social, 7 days</span></div>
+      </div>
+      <div class="card dr-chart-card">${dayChartSvg(30, today)}</div>
+      ${insightHtml(dayInsight())}
+
+      <div class="dr-sort">
+        ${[["new", "newest"], ["rating", "best rated"], ["focus", "most focus"], ["social", "least social"]].map(([k, l]) =>
+          `<button class="pomo-chip ${sort === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}
+      </div>
+      <div class="dr-list">
+        ${rows.map(({ r, s }) => `
+          <button class="dr-row ${r.date === today ? "today" : ""}" data-d="${r.date}" title="Edit this day's review">
+            <span class="dr-row-rate" style="--rate:${rateColour(r.rating)}">${r.rating}</span>
+            <span class="dr-row-main">
+              <span class="dr-row-date">${r.date === today ? "Today" : fmtDayLabel(dateFromYmd(r.date))}</span>
+              ${r.note ? `<span class="dr-row-note">${esc(r.note)}</span>` : ""}
+            </span>
+            <span class="dr-row-bars">
+              <span class="dr-bar f"><i style="width:${(s.focusSec / maxFocus) * 100}%"></i><em>${fmtHours(s.focusSec)}</em></span>
+              <span class="dr-bar s"><i style="width:${(r.socialMin / maxSocial) * 100}%"></i><em>${fmtMin(r.socialMin)}</em></span>
+            </span>
+          </button>`).join("")}
+      </div>` : `
+      <div class="card dr-empty">No day closed yet. Tonight at 22:00 the first review comes up by itself - or start it now.</div>`}
+    </div>`;
+
+  $("#dr-open", view).addEventListener("click", () => openDayReview(today));
+  $$(".dr-sort button", view).forEach((b) => b.addEventListener("click", () => { ui.daysSort = b.dataset.s; renderDays(); }));
+  $$(".dr-row", view).forEach((b) => b.addEventListener("click", () => openDayReview(b.dataset.d)));
 }
 
 /* ============================================================
@@ -5681,7 +6081,7 @@ function normalizeImported(d) {
 function emptyDb() {
   return {
     seedVersion: 4,
-    quests: [], tasks: [], sessions: [], habits: [], blocks: [], cookies: [], beliefs: [], reviews: [], weekGoals: [], metrics: [],
+    quests: [], tasks: [], sessions: [], habits: [], blocks: [], cookies: [], beliefs: [], reviews: [], weekGoals: [], dayReviews: [], metrics: [],
     settings: { sound: db?.settings?.sound !== false, showUpcoming: false },
     progress: { levels: {}, weekBeaten: null, dayBeaten: null },
   };
@@ -5786,8 +6186,13 @@ function paletteItems() {
     { icon: "◉", label: "Instant focus - start a timer now", hint: "⌥F", run: startInstantFocus },
     { icon: "☀", label: "Go to Today", hint: "2", run: () => setView("today") },
     { icon: "◆", label: "Go to Quests", hint: "3", run: () => setView("quests") },
-    { icon: "✦", label: "Go to Priming", hint: "5", run: () => setView("priming") },
+    { icon: "✦", label: "Go to Priming", hint: "6", run: () => setView("priming") },
     { icon: "◷", label: "Weekly review", run: () => openReview(startOfWeek(Date.now()), true) },
+    { icon: "☾", label: "Daily review - close today", run: () => openDayReview(ymd(Date.now())) },
+    { icon: "☾", label: "Go to Daily review - all days compared", hint: "4", run: () => setView("days") },
+    db.settings?.dayReview === false
+      ? { icon: "☾", label: "Bring back the 22:00 daily review", run: () => { db.settings.dayReview = true; save("Daily review on"); } }
+      : { icon: "☾", label: "Stop the 22:00 daily review from coming up", run: () => { db.settings = db.settings || {}; db.settings.dayReview = false; save("Daily review off"); } },
     { icon: "▤", label: "Go to Day log", hint: "1", run: () => setView("timeline") },
     { icon: "＋", label: "New task", hint: "N", run: () => { setView("today"); setTimeout(() => $("#quick-add-input")?.focus(), 50); } },
     { icon: "◇", label: "New quest", run: () => { setView("quests"); setTimeout(() => $(".new-quest-card")?.click(), 50); } },
@@ -5942,6 +6347,7 @@ function renderAll() {
   else if (ui.view === "quests") renderQuests();
   else if (ui.view === "cookies") renderCookies();
   else if (ui.view === "priming") renderPriming();
+  else if (ui.view === "days") renderDays();
   else renderTimeline();
 }
 
@@ -5998,8 +6404,9 @@ function setupKeyboard() {
       case "1": setView("timeline"); break;
       case "2": setView("today"); break;
       case "3": setView("quests"); break;
-      case "4": setView("cookies"); break;
-      case "5": setView("priming"); break;
+      case "4": setView("days"); break;
+      case "5": setView("cookies"); break;
+      case "6": setView("priming"); break;
       case "n": case "N": case "a": case "A":
         if (ui.view !== "today") setView("today");
         e.preventDefault();
@@ -6108,8 +6515,10 @@ function boot() {
     syncPhoneTimer();   // a reload ends any running pomodoro - clear a reminder left behind
     maybeShowPriming();
     setTimeout(maybeShowReview, 1200);
+    setTimeout(maybeShowDayReview, 1800);
   });
   setInterval(maybeShowReview, 5 * 60000);
+  setInterval(maybeShowDayReview, 60000);
   // keep the header honest, and let planned blocks speak up
   setInterval(renderHeader, 60000);
   checkBlockReminders();
