@@ -273,6 +273,7 @@ function normalizeDb(d) {
   if (!d.metrics) d.metrics = [];
   if (!d.weekGoals) d.weekGoals = [];
   if (!d.dayReviews) d.dayReviews = [];
+  if (!d.usageCats) d.usageCats = {};   // "app:Claude" -> "tools": how screen time is sorted
 }
 
 // a daily planner carries unfinished intent forward
@@ -692,7 +693,7 @@ function checkProgressEvents() {
 /* ---------- ui state ---------- */
 
 const ui = {
-  view: "timeline",   // the Day log is where a visit starts
+  view: "dash",   // the dashboard is where a visit starts - where did the day go
   selectedTaskId: null,
   recordScope: "week",
   focus: null, // { taskId, segStart, committed, mode, phase, phaseStart, phaseBase, cycles } - survives leaving the overlay
@@ -2976,6 +2977,405 @@ function openReview(weekStart, isPreview = false) {
 }
 
 /* ============================================================
+   DASHBOARD - where the day went, measured on the Mac (and the phone)
+   ============================================================ */
+// The numbers come from the devices themselves: the Mac sends FocusLock's per-app and
+// per-site counters every minute (usage_agent.py), the phone its own. They live in
+// questlog-usage.json in Drive, apart from the planner data - raw measurements, nothing
+// to merge or undo. Here they are only read. A usage day starts at 04:00, like
+// FocusLock's and the daily review's: 01:00 still belongs to the evening before.
+
+const USAGE_CACHE = "questlog_usage_cache";
+const USAGE_POLL = 2 * 60000;
+const USAGE_DAY_START = 4;   // hours
+const BROWSERS = new Set(["Firefox", "Safari", "Google Chrome", "Arc", "Zen", "Brave Browser", "Microsoft Edge"]);
+const DEVICE_LABEL = { mac: "Mac", phone: "Phone" };
+
+const USAGE_CATS = [
+  { id: "make", name: "Study & create", color: "#E2B34E" },
+  { id: "tools", name: "Work & tools", color: "#7FA7C9" },
+  { id: "talk", name: "Messages & mail", color: "#8FB573" },
+  { id: "feed", name: "Social & news", color: "#d96c5a" },
+  { id: "rest", name: "Other", color: "#8a8170" },
+];
+const UNSORTED = { id: null, name: "Not sorted", color: "#4f483d" };
+const catById = (id) => USAGE_CATS.find((c) => c.id === id) || UNSORTED;
+
+// first guesses, so the dashboard says something on day one - every one can be changed
+const USAGE_GUESS = {
+  make: ["Anki", "Microsoft Word", "Microsoft Excel", "Microsoft PowerPoint", "Pages", "Numbers", "Keynote",
+    "Notion", "Obsidian", "Zotero", "Cursor", "Xcode", "Code", "Visual Studio Code", "Blender", "Figma",
+    "executeprogram.com", "udemy.com", "coursera.org", "wu.ac.at", "overleaf.com", "docs.google.com",
+    "scholar.google.com", "duolingo.com", "khanacademy.org", "Duolingo"],
+  tools: ["Claude", "ChatGPT", "Gemini", "Perplexity", "Finder", "Systemeinstellungen", "System Settings",
+    "Vorschau", "Preview", "Terminal", "iTerm2", "Kalender", "Calendar", "Notizen", "Notes", "1Password",
+    "claude.ai", "chatgpt.com", "gemini.google.com", "perplexity.ai", "github.com", "google.com",
+    "drive.google.com", "calendar.google.com", "tunika99.github.io", "localhost", "deepl.com", "DeepL",
+    "translate.google.com", "maps.google.com", "Google Maps", "anachb.vor.at", "Wiener Linien", "Kamera", "Camera"],
+  talk: ["WhatsApp", "Beeper", "Messages", "Nachrichten", "Mail", "Microsoft Outlook", "Outlook", "Gmail",
+    "Slack", "Discord", "Telegram", "Signal", "Microsoft Teams", "Zoom", "zoom.us", "Phone", "Telefon",
+    "web.whatsapp.com", "mail.google.com", "outlook.cloud.microsoft", "outlook.office.com", "outlook.live.com",
+    "discord.com", "meet.google.com", "teams.microsoft.com", "web.telegram.org", "messages.google.com"],
+  feed: ["Instagram", "TikTok", "YouTube", "Reddit", "X", "Twitter", "Facebook", "Snapchat", "LinkedIn",
+    "Netflix", "Twitch", "Pinterest", "Threads", "BeReal", "9GAG",
+    "reddit.com", "youtube.com", "instagram.com", "tiktok.com", "x.com", "twitter.com", "facebook.com",
+    "linkedin.com", "netflix.com", "twitch.tv", "pinterest.com", "threads.net", "news.ycombinator.com",
+    "orf.at", "derstandard.at", "diepresse.com", "krone.at", "kurier.at", "ft.com", "spiegel.de", "zeit.de",
+    "nytimes.com", "theguardian.com", "bbc.com", "bbc.co.uk", "bloomberg.com", "economist.com", "9gag.com"],
+};
+const GUESS_MAP = new Map(Object.entries(USAGE_GUESS).flatMap(([cat, names]) => names.map((n) => [n.toLowerCase(), cat])));
+
+const usage = { devices: {}, version: "", loading: false, error: null, at: 0 };
+try {
+  const c = JSON.parse(appStore.getItem(USAGE_CACHE) || "null");
+  if (c && c.devices) Object.assign(usage, { devices: c.devices, version: c.version || "" });
+} catch (e) { /* a broken cache just means asking again */ }
+
+function usageToday() { return ymd(Date.now() - USAGE_DAY_START * HOUR); }
+
+async function usageFetch(force = false) {
+  if (!cloud.cfg || usage.loading) return;
+  if (!force && Date.now() - usage.at < 20000) return;
+  usage.loading = true;
+  try {
+    const out = await cloudCall("usage", { from: ymd(Date.now() - 120 * DAY), have: force ? "" : usage.version });
+    usage.at = Date.now();
+    usage.error = null;
+    if (!out.same) {
+      usage.devices = out.devices || {};
+      usage.version = String(out.version);
+      try { appStore.setItem(USAGE_CACHE, JSON.stringify({ devices: usage.devices, version: usage.version })); } catch (e) { /* full - fine */ }
+      if (ui.view === "dash") renderDash();
+    }
+  } catch (e) {
+    usage.error = String(e.message || e);
+    if (ui.view === "dash") renderDash();
+  } finally {
+    usage.loading = false;
+  }
+}
+
+const usageLabel = (key) => key.replace(/^(app|site):/, "").replace(/^www\./, "");
+const isSite = (key) => key.startsWith("site:");
+
+function usageCat(key) {
+  const own = db.usageCats || {};
+  if (own[key] !== undefined) return own[key];
+  const name = usageLabel(key).toLowerCase();
+  if (isSite(key)) {
+    // jobs.wu.ac.at follows a choice made for wu.ac.at
+    const parts = name.split(".");
+    for (let i = 1; i < parts.length - 1; i++) {
+      const parent = "site:" + parts.slice(i).join(".");
+      if (own[parent] !== undefined) return own[parent];
+    }
+    for (let i = 0; i < parts.length - 1; i++) {
+      const g = GUESS_MAP.get(parts.slice(i).join("."));
+      if (g) return g;
+    }
+    return null;
+  }
+  return GUESS_MAP.get(name) ?? null;
+}
+
+/* one device's day as rows: apps, with a browser replaced by the sites inside it */
+function usageItems(totals) {
+  const rows = {};
+  let browser = 0, sites = 0, browserName = "Browser";
+  for (const [k, v] of Object.entries(totals || {})) {
+    if (isSite(k)) { rows[k] = (rows[k] || 0) + v; sites += v; }
+    else if (BROWSERS.has(usageLabel(k))) { browser += v; browserName = usageLabel(k); }
+    else rows[k] = (rows[k] || 0) + v;
+  }
+  if (browser - sites > 60) rows[`app:${browserName} · other pages`] = browser - sites;
+  return rows;
+}
+const screenSec = (totals) => Object.entries(totals || {}).reduce((s, [k, v]) => s + (isSite(k) ? 0 : v), 0);
+
+/* everything about one usage day, across devices (or one device) */
+function usageDay(date, device = null) {
+  const out = { date, items: {}, byDevice: {}, screen: 0, hours: {}, placed: 0, has: false };
+  for (const [dev, days] of Object.entries(usage.devices)) {
+    if (device && dev !== device) continue;
+    const d = days[date];
+    if (!d) continue;
+    out.has = true;
+    const sec = screenSec(d.t);
+    out.byDevice[dev] = sec;
+    out.screen += sec;
+    for (const [k, v] of Object.entries(usageItems(d.t))) {
+      const id = dev === "mac" ? k : `${k}`;
+      out.items[id] = (out.items[id] || 0) + v;
+    }
+    for (const [h, t] of Object.entries(d.h || {})) {
+      const slot = (out.hours[h] = out.hours[h] || {});
+      for (const [k, v] of Object.entries(usageItems(t))) slot[k] = (slot[k] || 0) + v;
+      out.placed += screenSec(t);
+    }
+  }
+  out.cats = {};
+  for (const [k, v] of Object.entries(out.items)) {
+    const c = usageCat(k) ?? "none";
+    out.cats[c] = (out.cats[c] || 0) + v;
+  }
+  return out;
+}
+
+const usageDates = () => [...new Set(Object.values(usage.devices).flatMap((d) => Object.keys(d)))].sort();
+
+/* the minutes of "Social & news" a day measured - the daily review starts from this */
+function measuredSocialMin(date) {
+  const d = usageDay(date);
+  return d.has ? Math.round((d.cats.feed || 0) / 60) : null;
+}
+
+function catMenu(anchor, key) {
+  closeQuestMenu();
+  const menu = document.createElement("div");
+  menu.className = "qmenu";
+  menu.id = "qmenu";
+  const cur = usageCat(key);
+  menu.innerHTML = `<div class="qm-head">${esc(usageLabel(key))}</div>` + USAGE_CATS.map((c) =>
+    `<button data-c="${c.id}" class="${cur === c.id ? "on" : ""}"><span class="dot" style="background:${c.color}"></span>${c.name}</button>`).join("")
+    + (isSite(key) && usageLabel(key).split(".").length > 2
+      ? `<div class="qm-head">applies to this address only</div>` : "");
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  menu.style.left = clamp(r.left, 8, innerWidth - mw - 8) + "px";
+  menu.style.top = (r.bottom + mh + 8 > innerHeight ? r.top - mh - 6 : r.bottom + 6) + "px";
+  $$("button", menu).forEach((b) => b.addEventListener("click", () => {
+    closeQuestMenu();
+    db.usageCats = db.usageCats || {};
+    db.usageCats[key] = b.dataset.c;
+    save(`Sort ${usageLabel(key)}`);
+    renderAll();
+  }));
+  setTimeout(() => document.addEventListener("pointerdown", qmenuDismiss, { once: true }), 0);
+}
+
+/* hours of the day, 04:00 to 04:00, stacked by category; the gold strip is logged focus */
+function usageHourSvg(day, dayStart) {
+  const order = [...Array(24)].map((_, i) => (i + USAGE_DAY_START) % 24);
+  const used = order.filter((h) => day.hours[h]);
+  const focusAt = (h) => {
+    const off = (h - USAGE_DAY_START + 24) % 24;
+    const a = dayStart + (USAGE_DAY_START + off) * HOUR;
+    return questSecondsBetween(a, a + HOUR);
+  };
+  const withFocus = order.filter((h) => focusAt(h) > 0);
+  // show 07:00-24:00 at least, wider if something happened outside
+  const idx = (h) => order.indexOf(h);
+  let lo = Math.min(idx(7), ...used.map(idx), ...withFocus.map(idx));
+  let hi = Math.max(idx(23), ...used.map(idx), ...withFocus.map(idx));
+  const hours = order.slice(lo, hi + 1);
+  const narrow = matchMedia("(max-width: 600px)").matches;   // a phone draws fewer, larger units
+  const W = narrow ? 380 : 720, H = narrow ? 190 : 176, PAD = 22, top = 14, chartH = H - PAD - top - 10;
+  const step = W / hours.length, bw = Math.min(26, step * 0.72);
+  let bars = "", labels = "", strips = "";
+  hours.forEach((h, i) => {
+    const x = i * step + (step - bw) / 2;
+    const slot = day.hours[h] || {};
+    const byCat = {};
+    for (const [k, v] of Object.entries(slot)) { const c = usageCat(k) ?? "none"; byCat[c] = (byCat[c] || 0) + v; }
+    let y = top + chartH;
+    const tip = Object.entries(slot).sort((a, b) => b[1] - a[1]).slice(0, 4)
+      .map(([k, v]) => `${usageLabel(k)} ${fmtMin(Math.max(1, Math.round(v / 60)))}`).join(" · ");
+    for (const c of [...USAGE_CATS.map((x) => x.id), "none"]) {
+      const v = Math.min(byCat[c] || 0, 3600);
+      if (!v) continue;
+      const hgt = (v / 3600) * chartH;
+      y -= hgt;
+      bars += `<rect x="${x}" y="${y}" width="${bw}" height="${Math.max(1, hgt - 1)}" rx="2" fill="${catById(c === "none" ? null : c).color}"><title>${String(h).padStart(2, "0")}:00 - ${esc(tip)}</title></rect>`;
+    }
+    const f = focusAt(h);
+    if (f > 0) strips += `<rect x="${x}" y="${top + chartH + 3}" width="${bw * Math.min(1, f / 3600)}" height="3" rx="1.5" fill="var(--gold, #E2B34E)"><title>${fmtMin(Math.round(f / 60))} logged focus</title></rect>`;
+    if (h % 3 === 0) labels += `<text x="${x + bw / 2}" y="${H - 4}" text-anchor="middle" font-size="10" fill="#8a8170">${String(h).padStart(2, "0")}</text>`;
+  });
+  const grid = [0.5, 1].map((p) => `<line x1="0" x2="${W}" y1="${top + chartH * (1 - p)}" y2="${top + chartH * (1 - p)}" stroke="#ffffff" stroke-opacity="0.05"/>
+    <text x="${W}" y="${top + chartH * (1 - p) - 3}" text-anchor="end" font-size="9" fill="#6f6656">${p === 1 ? "60m" : "30m"}</text>`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Screen time per hour">${grid}${bars}${strips}${labels}</svg>`;
+}
+
+/* the last days side by side, stacked by category, focus as a gold line on top */
+function usageWeekSvg(endDate, n, selected) {
+  const days = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const date = ymd(dateFromYmd(endDate) - i * DAY + HOUR * 3);
+    const a = dateFromYmd(date) + USAGE_DAY_START * HOUR;
+    days.push({ date, u: usageDay(date), focus: questSecondsBetween(a, a + DAY) });
+  }
+  const max = Math.max(4 * 3600, ...days.map((d) => d.u.screen), ...days.map((d) => d.focus));
+  const W = 380, H = 190, PAD = 20, chartH = H - PAD - 8;
+  const step = W / n, bw = Math.min(34, step * 0.62);
+  let out = "";
+  days.forEach((d, i) => {
+    const x = i * step + (step - bw) / 2;
+    let y = 8 + chartH;
+    for (const c of [...USAGE_CATS.map((x) => x.id), "none"]) {
+      const v = d.u.cats[c] || 0;
+      if (!v) continue;
+      const hgt = (v / max) * chartH;
+      y -= hgt;
+      out += `<rect x="${x}" y="${y}" width="${bw}" height="${Math.max(1, hgt - 1)}" rx="2" fill="${catById(c === "none" ? null : c).color}" opacity="${d.date === selected ? 1 : 0.7}"/>`;
+    }
+    if (d.focus > 0) {
+      const fy = 8 + chartH - (d.focus / max) * chartH;
+      out += `<line x1="${x - 3}" x2="${x + bw + 3}" y1="${fy}" y2="${fy}" stroke="#E2B34E" stroke-width="2.5" stroke-linecap="round"/>`;
+    }
+    const lab = d.date === usageToday() ? "today" : new Date(dateFromYmd(d.date)).toLocaleDateString("en-US", { weekday: "short" });
+    out += `<text x="${x + bw / 2}" y="${H - 4}" text-anchor="middle" font-size="11" fill="${d.date === selected ? "#e8dcc4" : "#8a8170"}">${lab}</text>`;
+    out += `<rect class="uw-hit" data-d="${d.date}" x="${i * step}" y="0" width="${step}" height="${H}" fill="transparent"><title>${fmtDayLabel(dateFromYmd(d.date))}: ${fmtHours(d.u.screen)} on screens, ${fmtHours(d.focus)} focus</title></rect>`;
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Screen time per day">${out}</svg>`;
+}
+
+function renderDash() {
+  const view = $("#view");
+  const today = usageToday();
+  const date = ui.dashDate || today;
+  const isToday = date === today;
+  const dev = ui.dashDevice && usage.devices[ui.dashDevice] ? ui.dashDevice : null;
+  const day = usageDay(date, dev);
+  const dayStart = dateFromYmd(date);
+  const focus = questSecondsBetween(dayStart + USAGE_DAY_START * HOUR, dayStart + DAY + USAGE_DAY_START * HOUR);
+  const prev = [];
+  for (let i = 1; i <= 7; i++) { const u = usageDay(ymd(dayStart - i * DAY + 3 * HOUR), dev); if (u.has) prev.push(u); }
+  const avg = (f) => (prev.length ? prev.reduce((s, u) => s + f(u), 0) / prev.length : null);
+  const cmp = (v, a, lowerIsBetter) => {
+    if (a == null || a < 60) return "";
+    const diff = v - a;
+    if (Math.abs(diff) < Math.max(300, a * 0.1)) return `<em class="ud-cmp">about your average</em>`;
+    const good = lowerIsBetter ? diff < 0 : diff > 0;
+    return `<em class="ud-cmp ${good ? "good" : "bad"}">${diff > 0 ? "+" : "−"}${fmtHours(Math.abs(diff))} vs 7-day avg</em>`;
+  };
+  const devices = Object.keys(usage.devices).filter((d) => Object.keys(usage.devices[d]).length);
+  const items = Object.entries(day.items).sort((a, b) => b[1] - a[1]);
+  const unsorted = items.filter(([k, v]) => usageCat(k) == null && v >= 60);
+  const filter = ui.dashFilter || null;
+  const shown = items.filter(([k, v]) => v >= 30 && (filter === null ? true : filter === "none" ? usageCat(k) == null : usageCat(k) === filter));
+  const maxItem = shown.length ? shown[0][1] : 1;
+  const lim = ui.dashAll ? shown.length : 14;
+  const feed = day.cats.feed || 0;
+  const unplaced = day.screen - day.placed;
+  const dateLabel = isToday ? "Today" : fmtDayLabel(dayStart);
+
+  let body;
+  if (!cloud.cfg && !calCloudReady) {
+    body = `<div class="card ud-empty">Loading screen time…</div>`;   // the login is not read yet
+  } else if (!cloud.cfg) {
+    body = `<div class="card ud-empty">Log in (bottom left) to see screen time - it is measured on your devices and kept in your Drive.</div>`;
+  } else if (!devices.length) {
+    body = `<div class="card ud-empty">${usage.loading || !usage.at ? "Loading screen time…" : usage.error
+      ? (usage.error === "unknown action"
+        ? "The Apps Script is still the old version - paste the new one and deploy it as a new version."
+        : `Screen time not reachable: ${esc(usage.error)}`)
+      : "No screen time yet. The Mac sends it every minute once its helper runs; the phone comes next."}</div>`;
+  } else if (!day.has) {
+    body = `<div class="card ud-empty">Nothing measured on ${isToday ? "this day yet" : esc(dateLabel)}.</div>
+      <div class="card ud-week"><div class="ud-card-head">Last 7 days</div>${usageWeekSvg(isToday ? today : date, 7, date)}</div>`;
+  } else {
+    body = `
+      <div class="ud-stats">
+        <div class="rv-stat"><b>${fmtHours(day.screen)}</b><span>on screens${devices.length > 1 && !dev
+          ? ` <i>${Object.entries(day.byDevice).map(([d, s]) => `${DEVICE_LABEL[d] || d} ${fmtHours(s)}`).join(" · ")}</i>` : ""}</span>
+          ${cmp(day.screen, avg((u) => u.screen), true)}</div>
+        <div class="rv-stat"><b class="ud-gold">${fmtHours(focus)}</b><span>focus logged${day.screen > 600 && focus > 0
+          ? ` <i>${Math.round((focus / day.screen) * 100)}% of screen time</i>` : ""}</span></div>
+        <div class="rv-stat"><b class="soc">${fmtHours(feed)}</b><span>social &amp; news</span>
+          ${cmp(feed, avg((u) => u.cats.feed || 0), true)}</div>
+        <div class="rv-stat"><b style="color:${catById("make").color}">${fmtHours(day.cats.make || 0)}</b><span>study &amp; create</span>
+          ${cmp(day.cats.make || 0, avg((u) => u.cats.make || 0), false)}</div>
+      </div>
+
+      <div class="card ud-split">
+        <div class="ud-catbar">${[...USAGE_CATS, UNSORTED].map((c) => {
+          const v = day.cats[c.id ?? "none"] || 0;
+          return v ? `<i style="flex:${v};background:${c.color}" title="${c.name} ${fmtHours(v)}"></i>` : "";
+        }).join("")}</div>
+        <div class="ud-legend">${[...USAGE_CATS, UNSORTED].map((c) => {
+          const key = c.id ?? "none";
+          const v = day.cats[key] || 0;
+          return v ? `<button class="ud-leg ${filter === key ? "on" : ""}" data-f="${key}"><span class="dot" style="background:${c.color}"></span>${c.name}<b>${fmtHours(v)}</b></button>` : "";
+        }).join("")}</div>
+      </div>
+
+      <div class="card ud-hours">
+        <div class="ud-card-head">Hour by hour <span>${day.placed ? "bars: screen time by category · gold: logged focus" : ""}</span></div>
+        ${day.placed ? usageHourSvg(day, dayStart) : `<div class="ud-note">No hourly values for this day - they start with the Mac helper.</div>`}
+        ${day.placed && unplaced > 600 ? `<div class="ud-note">${fmtHours(unplaced)} of this day were measured before the hourly record started.</div>` : ""}
+      </div>
+
+      <div class="ud-cols">
+        <div class="card ud-list">
+          <div class="ud-card-head">Where it went
+            ${filter !== null ? `<button class="tool-btn ud-clear">${filter === "none" ? "Not sorted" : catById(filter).name} ✕</button>` : ""}
+          </div>
+          ${unsorted.length && filter !== "none" ? `<button class="ud-unsorted" data-f="none">${unsorted.length} not sorted yet - tap the dot beside a name to sort it</button>` : ""}
+          ${shown.slice(0, lim).map(([k, v]) => {
+            const c = catById(usageCat(k));
+            return `<div class="ud-row">
+              <button class="ud-cat" data-k="${esc(k)}" title="Sort: ${c.name}" style="--c:${c.color}"></button>
+              <span class="ud-name">${isSite(k) ? `<span class="ud-site">◌</span>` : ""}${esc(usageLabel(k))}</span>
+              <span class="ud-bar"><i style="width:${(v / maxItem) * 100}%;background:${c.color}"></i></span>
+              <span class="ud-time">${fmtHours(v)}</span>
+            </div>`;
+          }).join("")}
+          ${shown.length > lim ? `<button class="tool-btn ud-more">Show all ${shown.length}</button>` : ""}
+        </div>
+        <div class="card ud-week">
+          <div class="ud-card-head">Last 7 days</div>
+          ${usageWeekSvg(isToday ? today : date, 7, date)}
+          <div class="ud-note">Tap a day to open it. The gold line is logged focus.</div>
+        </div>
+      </div>`;
+  }
+
+  view.innerHTML = `
+    <div class="view-inner">
+      <div class="view-head-row">
+        <div>
+          <h2 class="view-title">Dashboard</h2>
+          <div class="view-sub">Where the day went - measured on your devices, not remembered.</div>
+        </div>
+        <div class="tl-nav">
+          ${isToday ? "" : `<button id="ud-today" class="tool-btn">Back to today</button>`}
+          <button id="ud-prev" class="tl-nav-btn" title="Previous day (←)">‹</button>
+          <span class="tl-nav-date">${dateLabel}</span>
+          <button id="ud-next" class="tl-nav-btn" title="Next day (→)" ${isToday ? "disabled" : ""}>›</button>
+        </div>
+      </div>
+      ${devices.length > 1 ? `<div class="dr-sort ud-devs">${[[null, "All devices"], ...devices.map((d) => [d, DEVICE_LABEL[d] || d])].map(([d, l]) =>
+        `<button class="pomo-chip ${dev === d ? "on" : ""}" data-dev="${d ?? ""}">${l}</button>`).join("")}</div>` : ""}
+      ${body}
+    </div>`;
+
+  $("#ud-prev", view).addEventListener("click", () => dashShiftDay(-1));
+  $("#ud-next", view).addEventListener("click", () => dashShiftDay(1));
+  $("#ud-today", view)?.addEventListener("click", () => { ui.dashDate = null; renderDash(); });
+  $$(".ud-devs button", view).forEach((b) => b.addEventListener("click", () => { ui.dashDevice = b.dataset.dev || null; renderDash(); }));
+  $$(".ud-leg, .ud-unsorted", view).forEach((b) => b.addEventListener("click", () => {
+    ui.dashFilter = ui.dashFilter === b.dataset.f ? null : b.dataset.f; ui.dashAll = false; renderDash();
+  }));
+  $(".ud-clear", view)?.addEventListener("click", () => { ui.dashFilter = null; renderDash(); });
+  $(".ud-more", view)?.addEventListener("click", () => { ui.dashAll = true; renderDash(); });
+  $$(".ud-cat", view).forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); catMenu(b, b.dataset.k); }));
+  $$(".uw-hit", view).forEach((r) => r.addEventListener("click", () => {
+    ui.dashDate = r.dataset.d === today ? null : r.dataset.d; renderDash();
+  }));
+  usageFetch();
+}
+
+function dashShiftDay(n) {
+  const today = usageToday();
+  const cur = ui.dashDate || today;
+  const next = ymd(dateFromYmd(cur) + n * DAY + 3 * HOUR);
+  if (next > today) return;
+  ui.dashDate = next === today ? null : next;
+  renderDash();
+}
+
+/* ============================================================
    DAILY REVIEW - closing the day at 22:00, then every day side by side
    ============================================================ */
 // Built to be kept, not admired: under a minute, same three questions every night, facts
@@ -3081,7 +3481,8 @@ function openDayReview(date) {
   const st = dayStats(date);
   const prior = dayReviewFor(date);
   const draft = {
-    socialMin: prior ? prior.socialMin : null,
+    // measured screen time starts the answer; the review still asks
+    socialMin: prior ? prior.socialMin : measuredSocialMin(date),
     rating: prior ? prior.rating : null,
     note: prior ? prior.note || "" : "",
   };
@@ -3138,6 +3539,13 @@ function openDayReview(date) {
           <div class="rv-eyebrow">Step 2</div>
           <h2 class="rv-title">Time on social media</h2>
           <p class="rv-lede">Feeds, videos, scrolling - all of it. Your phone's screen time knows the real number.</p>
+          ${(() => {
+            const m = measuredSocialMin(date);
+            if (m == null) return "";
+            const devs = Object.keys(usage.devices).filter((d) => usage.devices[d][date]);
+            const where = devs.map((d) => DEVICE_LABEL[d] || d).join(" + ");
+            return `<p class="dr-measured">Measured on ${esc(where)}: <b class="soc">${fmtMin(m)}</b> social &amp; news${devs.includes("phone") ? "" : " - add what the phone knows"}.</p>`;
+          })()}
         </div>
         <div class="dr-chips">
           ${SOCIAL_CHIPS.map((m) => `<button class="dr-chip ${draft.socialMin === m ? "on" : ""}" data-m="${m}">${m === 0 ? "none" : fmtMin(m) + (m === 240 ? "+" : "")}</button>`).join("")}
@@ -6081,7 +6489,7 @@ function normalizeImported(d) {
 function emptyDb() {
   return {
     seedVersion: 4,
-    quests: [], tasks: [], sessions: [], habits: [], blocks: [], cookies: [], beliefs: [], reviews: [], weekGoals: [], dayReviews: [], metrics: [],
+    quests: [], tasks: [], sessions: [], habits: [], blocks: [], cookies: [], beliefs: [], reviews: [], weekGoals: [], dayReviews: [], metrics: [], usageCats: {},
     settings: { sound: db?.settings?.sound !== false, showUpcoming: false },
     progress: { levels: {}, weekBeaten: null, dayBeaten: null },
   };
@@ -6184,16 +6592,17 @@ function openBackupMenu(anchor) {
 function paletteItems() {
   const items = [
     { icon: "◉", label: "Instant focus - start a timer now", hint: "⌥F", run: startInstantFocus },
-    { icon: "☀", label: "Go to Today", hint: "2", run: () => setView("today") },
-    { icon: "◆", label: "Go to Quests", hint: "3", run: () => setView("quests") },
-    { icon: "✦", label: "Go to Priming", hint: "6", run: () => setView("priming") },
+    { icon: "◔", label: "Go to Dashboard - where the day went", hint: "1", run: () => setView("dash") },
+    { icon: "☀", label: "Go to Today", hint: "3", run: () => setView("today") },
+    { icon: "◆", label: "Go to Quests", hint: "4", run: () => setView("quests") },
+    { icon: "✦", label: "Go to Priming", hint: "7", run: () => setView("priming") },
     { icon: "◷", label: "Weekly review", run: () => openReview(startOfWeek(Date.now()), true) },
     { icon: "☾", label: "Daily review - close today", run: () => openDayReview(ymd(Date.now())) },
-    { icon: "☾", label: "Go to Daily review - all days compared", hint: "4", run: () => setView("days") },
+    { icon: "☾", label: "Go to Daily review - all days compared", hint: "5", run: () => setView("days") },
     db.settings?.dayReview === false
       ? { icon: "☾", label: "Bring back the 22:00 daily review", run: () => { db.settings.dayReview = true; save("Daily review on"); } }
       : { icon: "☾", label: "Stop the 22:00 daily review from coming up", run: () => { db.settings = db.settings || {}; db.settings.dayReview = false; save("Daily review off"); } },
-    { icon: "▤", label: "Go to Day log", hint: "1", run: () => setView("timeline") },
+    { icon: "▤", label: "Go to Day log", hint: "2", run: () => setView("timeline") },
     { icon: "＋", label: "New task", hint: "N", run: () => { setView("today"); setTimeout(() => $("#quick-add-input")?.focus(), 50); } },
     { icon: "◇", label: "New quest", run: () => { setView("quests"); setTimeout(() => $(".new-quest-card")?.click(), 50); } },
   ];
@@ -6327,6 +6736,7 @@ function setView(v) {
   ui.view = v;
   ui.questDetail = null;
   if (v === "timeline") ui.tlDate = null;
+  if (v === "dash") { ui.dashDate = null; ui.dashFilter = null; ui.dashAll = false; }
   ui.tlScrollDay = null;   // coming back to the Day log starts at the morning again
   ui.animateList = true;
   closeQuestMenu();
@@ -6348,6 +6758,7 @@ function renderAll() {
   else if (ui.view === "cookies") renderCookies();
   else if (ui.view === "priming") renderPriming();
   else if (ui.view === "days") renderDays();
+  else if (ui.view === "dash") renderDash();
   else renderTimeline();
 }
 
@@ -6401,12 +6812,13 @@ function setupKeyboard() {
     if (typing) return;
 
     switch (e.key) {
-      case "1": setView("timeline"); break;
-      case "2": setView("today"); break;
-      case "3": setView("quests"); break;
-      case "4": setView("days"); break;
-      case "5": setView("cookies"); break;
-      case "6": setView("priming"); break;
+      case "1": setView("dash"); break;
+      case "2": setView("timeline"); break;
+      case "3": setView("today"); break;
+      case "4": setView("quests"); break;
+      case "5": setView("days"); break;
+      case "6": setView("cookies"); break;
+      case "7": setView("priming"); break;
       case "n": case "N": case "a": case "A":
         if (ui.view !== "today") setView("today");
         e.preventDefault();
@@ -6436,9 +6848,11 @@ function setupKeyboard() {
         break;
       case "ArrowLeft":
         if (ui.view === "timeline") { e.preventDefault(); tlShiftDay(-1); }
+        else if (ui.view === "dash") { e.preventDefault(); dashShiftDay(-1); }
         break;
       case "ArrowRight":
         if (ui.view === "timeline") { e.preventDefault(); tlShiftDay(1); }
+        else if (ui.view === "dash") { e.preventDefault(); dashShiftDay(1); }
         break;
       case " ": case "x": case "X":
         if (ui.view === "today" && ui.selectedTaskId) {
@@ -6512,13 +6926,21 @@ function boot() {
   cloudBoot().finally(() => {
     calCloudReady = true;
     if (ui.view === "timeline") renderCalColumn(startOfDay(tlDay()));
+    if (ui.view === "dash") renderDash();   // it was drawn before the login was read
     syncPhoneTimer();   // a reload ends any running pomodoro - clear a reminder left behind
     maybeShowPriming();
     setTimeout(maybeShowReview, 1200);
     setTimeout(maybeShowDayReview, 1800);
   });
   setInterval(maybeShowReview, 5 * 60000);
-  setInterval(maybeShowDayReview, 60000);
+  setInterval(() => { if (ui.view === "dash" && !document.hidden) usageFetch(); }, USAGE_POLL);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && ui.view === "dash") usageFetch(); });
+  setInterval(() => {
+    // fresh screen time for the review that comes at 22:00
+    const h = new Date().getHours();
+    if (!document.hidden && (h >= DAY_REVIEW_HOUR - 1 || h < DAY_REVIEW_UNTIL)) usageFetch();
+    maybeShowDayReview();
+  }, 60000);
   // keep the header honest, and let planned blocks speak up
   setInterval(renderHeader, 60000);
   checkBlockReminders();
