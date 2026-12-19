@@ -3042,6 +3042,7 @@ async function usageFetch(force = false) {
       try { appStore.setItem(USAGE_CACHE, JSON.stringify({ devices: usage.devices, version: usage.version })); } catch (e) { /* full - fine */ }
       if (ui.view === "dash") renderDash();
       autoCheckHabits();
+      androidPush();
     }
   } catch (e) {
     usage.error = String(e.message || e);
@@ -3182,14 +3183,23 @@ function habitAutoSec(h, date) {
   return sec;
 }
 
+/* time a habit got on a day: app time or its own timer, whichever is more - a timer
+   running while the app is open measures the same minutes, so they never add up */
+function habitTimerSec(h, date) {
+  let sec = h.time?.[date] || 0;
+  if (h.timer?.start && date === usageToday()) sec += Math.max(0, (Date.now() - h.timer.start) / 1000);
+  return sec;
+}
+function habitProgressSec(h, date) { return Math.max(habitAutoSec(h, date), habitTimerSec(h, date)); }
+
 function autoCheckHabits() {
   const dates = [...Array(7)].map((_, i) => addDays(usageToday(), -i));
   const done = [];
   for (const h of db.habits || []) {
-    if (!h.auto?.targets?.length || !(h.auto.min > 0)) continue;
+    if (!(h.auto?.min > 0)) continue;
     for (const d of dates) {
       if (h.checks[d] || h.autoSkip?.[d]) continue;   // unchecked by hand stays unchecked
-      const sec = habitAutoSec(h, d);
+      const sec = habitProgressSec(h, d);
       if (sec >= h.auto.min * 60) { h.checks[d] = true; if (!done.includes(h.name)) done.push(h.name); }
     }
   }
@@ -3217,7 +3227,7 @@ function openHabitEdit(h, anchor) {
   closeHabitEdit();
   closeQuestMenu();
   const isNew = !h;
-  const draft = { name: h?.name || "", min: h?.auto?.min || 25, targets: [...(h?.auto?.targets || [])] };
+  const draft = { name: h?.name || "", min: h ? h.auto?.min || 0 : 25, targets: [...(h?.auto?.targets || [])] };
   const pop = document.createElement("div");
   pop.id = "ud-habit-edit";
   pop.className = "ud-pop";
@@ -3230,8 +3240,8 @@ function openHabitEdit(h, anchor) {
   const render = () => {
     pop.innerHTML = `
       <input id="uhe-name" class="uhe-name" placeholder="Habit name, e.g. Meditation" value="${esc(draft.name)}" autocomplete="off"/>
-      <div class="uhe-label">Checks itself after</div>
-      <div class="uhe-min"><input id="uhe-min" type="number" min="1" max="600" step="5" inputmode="numeric" value="${draft.min}"/> minutes on</div>
+      <div class="uhe-label">Done after</div>
+      <div class="uhe-min"><input id="uhe-min" type="number" min="0" max="600" step="5" inputmode="numeric" value="${draft.min}"/> minutes - with the timer ▶ or on these apps</div>
       <div class="uhe-targets">${draft.targets.length ? draft.targets.map((t, i) =>
         `<span class="uhe-t">${esc(t)}<button data-i="${i}" aria-label="Remove ${esc(t)}">×</button></span>`).join("")
         : `<span class="uhe-none">no app or site yet - only checked by hand</span>`}</div>
@@ -3240,7 +3250,7 @@ function openHabitEdit(h, anchor) {
         <button class="tool-btn" type="submit">Add</button>
       </form>
       <datalist id="uhe-known">${knownTargets().slice(0, 300).map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
-      <div class="uhe-hint">Several apps or sites add up. Phone apps count once the phone sends its screen time.</div>
+      <div class="uhe-hint">Several apps or sites add up. If the timer runs while the app is open, the minutes count once. 0 minutes: only checked by hand.</div>
       <div class="uhe-foot">
         <button class="tool-btn" id="uhe-cancel" type="button">Cancel</button>
         <button class="form-btn" id="uhe-save" type="button">${isNew ? "Add habit" : "Save"}</button>
@@ -3266,7 +3276,7 @@ function openHabitEdit(h, anchor) {
       if (pending && !draft.targets.includes(pending)) draft.targets.push(pending);
       const name = draft.name.trim();
       if (!name) { $("#uhe-name", pop).focus(); return; }
-      const auto = draft.targets.length && draft.min > 0 ? { min: draft.min, targets: draft.targets } : null;
+      const auto = draft.min > 0 ? { min: draft.min, targets: draft.targets } : null;
       if (isNew) db.habits.push({ id: uid(), name, questId: null, checks: {}, ...(auto ? { auto } : {}) });
       else { h.name = name; if (auto) h.auto = auto; else delete h.auto; }
       save(isNew ? `Add habit “${name}”` : `Edit habit “${name}”`);
@@ -3301,22 +3311,85 @@ function toggleHabitDay(h, date, btn) {
 
 function habitsHtml(date) {
   const habits = db.habits || [];
+  const isToday = date === usageToday();
   return `<section class="ud-sec">
     <div class="ud-h">Habits</div>
     ${habits.map((h) => {
       const done = !!h.checks[date];
-      const need = h.auto?.targets?.length && h.auto.min > 0 ? h.auto.min * 60 : 0;
-      const sec = need ? habitAutoSec(h, date) : 0;
+      const min = h.auto?.min || 0;
+      const running = isToday && !!h.timer?.start;
+      const sec = habitProgressSec(h, date);
+      const showProgress = min > 0 && (h.auto?.targets?.length || sec > 0 || running);
       const streak = habitStreak(h);
-      return `<div class="ud-habit ${done ? "done" : ""}">
+      return `<div class="ud-habit ${done ? "done" : ""} ${running ? "running" : ""}">
         <button class="ud-hcheck" data-h="${h.id}" aria-pressed="${done}" aria-label="${done ? "Uncheck" : "Check"} ${esc(h.name)}">${done ? "✓" : ""}</button>
-        <button class="ud-hname" data-h="${h.id}" title="Edit - name, apps, minutes">${esc(h.name)}</button>
-        <span class="ud-hauto">${need ? `${fmtMin(Math.round(sec / 60))} / ${fmtMin(h.auto.min)} · ${esc(h.auto.targets.join(", "))}` : ""}</span>
+        <button class="ud-hname" data-h="${h.id}" title="Edit - name, minutes, apps">${esc(h.name)}</button>
+        <span class="ud-hauto">${running ? `<b class="ud-live" data-start="${h.timer.start}">${fmtTimer((Date.now() - h.timer.start) / 1000)}</b> ` : ""}${
+          showProgress ? `${fmtMin(Math.round(sec / 60))} / ${fmtMin(min)}${h.auto.targets.length ? " · " + esc(h.auto.targets.join(", ")) : ""}`
+          : !running && sec > 0 ? fmtMin(Math.round(sec / 60)) : ""}</span>
         <span class="ud-hstreak">${streak > 0 ? streak + "d" : ""}</span>
+        ${isToday ? `<button class="ud-htimer" data-h="${h.id}" title="${running ? "Stop the timer" : "Start a timer for " + esc(h.name)}">${running ? "■" : "▶"}</button>` : `<span></span>`}
       </div>`;
     }).join("")}
     <button class="ud-addhabit" id="ud-addhabit">+ Habit</button>
   </section>`;
+}
+
+/* ---------- inside the Android app (questlog-android, a WebView around this page) ---------- */
+// The app measures the phone's screen time itself and shows a home-screen widget. From here it
+// gets the login (to send screen time) and the sorting rules and habits (to draw the widget).
+const android = window.QuestlogAndroid || null;
+let androidSig = "", androidSyncAt = 0;
+function androidPush() {
+  if (!android) return;
+  try {
+    const date = usageToday();
+    const rules = {
+      date,
+      own: db.usageCats || {},
+      guess: Object.fromEntries(GUESS_MAP),
+      browsers: [...BROWSERS],
+      habits: (db.habits || []).map((h) => ({
+        id: h.id, name: h.name, done: !!h.checks[date], min: h.auto?.min || 0, targets: h.auto?.targets || [],
+        timeSec: h.time?.[date] || 0, timerStart: h.timer?.start || 0,
+      })),
+    };
+    const cfg = cloud.cfg ? JSON.stringify({ url: cloud.cfg.url, token: cloud.cfg.token }) : "";
+    const sig = JSON.stringify(rules) + cfg;
+    if (sig === androidSig) return;
+    androidSig = sig;
+    if (cfg) android.config(cfg);
+    android.rules(JSON.stringify(rules));
+  } catch (e) { /* an older build of the app */ }
+}
+function androidSyncSoon() {
+  if (!android || Date.now() - androidSyncAt < 60000) return;
+  androidSyncAt = Date.now();
+  try { android.syncNow(); } catch (e) { /* older build */ }
+}
+const androidNeedsAccess = () => { try { return !!android && !android.hasUsageAccess(); } catch (e) { return false; } };
+
+/* a timer on a habit: for what no screen measures (sport, a paper book) - or to be sure */
+function toggleHabitTimer(h) {
+  const date = usageToday();
+  if (h.timer?.start) {
+    const sec = Math.round((Date.now() - h.timer.start) / 1000);
+    delete h.timer;
+    if (sec >= 30) {
+      h.time = { ...(h.time || {}), [date]: (h.time?.[date] || 0) + sec };
+      // no minutes set: any real stretch of time is the habit done
+      if (!(h.auto?.min > 0) && sec >= 60 && !h.checks[date]) h.checks[date] = true;
+    }
+    save(`Timer “${h.name}” ${fmtMin(Math.max(1, Math.round(sec / 60)))}`);
+    renderAll();
+    autoCheckHabits();
+  } else {
+    for (const o of db.habits) if (o.timer) delete o.timer;   // one timer at a time
+    h.timer = { start: Date.now() };
+    sfx.check?.();
+    save(`Start timer “${h.name}”`);
+    renderAll();
+  }
 }
 
 /* hours 04:00-04:00 as one strip: green focus, red wasted, grey the rest */
@@ -3406,6 +3479,7 @@ function renderDash() {
         ? " · " + Object.entries(day.byDevice).map(([d, s]) => `${DEVICE_LABEL[d] || d} ${fmtHours(s)}`).join(" · ") : ""}` : esc(status)}${
         logged > 0 ? ` · ${fmtHours(logged)} logged in focus sessions` : ""}</div>
 
+      ${androidNeedsAccess() ? `<button class="ud-banner" id="ud-access">Allow usage access - then the phone's screen time counts too</button>` : ""}
       ${habitsHtml(date)}
 
       ${day.has ? `
@@ -3436,6 +3510,9 @@ function renderDash() {
   $$(".ud-row", view).forEach((b) => b.addEventListener("click", () => catMenu(b, b.dataset.k)));
   $$(".ud-hcheck", view).forEach((b) => b.addEventListener("click", () => toggleHabitDay(db.habits.find((h) => h.id === b.dataset.h), date, b)));
   $$(".ud-hname", view).forEach((b) => b.addEventListener("click", () => openHabitEdit(db.habits.find((h) => h.id === b.dataset.h), b)));
+  $("#ud-access", view)?.addEventListener("click", () => { try { android.openUsageAccess(); } catch (e) { /* older build */ } });
+  androidSyncSoon();
+  $$(".ud-htimer", view).forEach((b) => b.addEventListener("click", () => toggleHabitTimer(db.habits.find((h) => h.id === b.dataset.h))));
   $("#ud-addhabit", view).addEventListener("click", (e) => openHabitEdit(null, e.currentTarget));
   usageFetch();
 }
@@ -6906,6 +6983,7 @@ function closeNav() {
 
 function renderAll() {
   document.body.classList.toggle("view-dash", ui.view === "dash");
+  androidPush();
   $$(".nav-item").forEach((b) => b.classList.toggle("on", b.dataset.view === ui.view));
   renderHeader();
   renderHabits();
@@ -7091,6 +7169,11 @@ function boot() {
     setTimeout(maybeShowDayReview, 1800);
   });
   setInterval(maybeShowReview, 5 * 60000);
+  setInterval(() => {
+    $$(".ud-live").forEach((el) => { el.textContent = fmtTimer((Date.now() - Number(el.dataset.start)) / 1000); });
+  }, 1000);
+  // back in the Android app: its stopped page missed what happened meanwhile
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { androidSyncSoon(); if (ui.view === "dash") renderDash(); } });
   // every view: habits tied to apps check themselves even when the dashboard is closed
   setInterval(() => { if (!document.hidden) usageFetch(); }, USAGE_POLL);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) usageFetch(); });
