@@ -248,7 +248,7 @@ function cloudBusy() {
   const a = document.activeElement;
   const typingInto = a && ((/^(INPUT|TEXTAREA)$/.test(a.tagName) && a.value) || a.isContentEditable);
   if (typingInto) return true;
-  return !!document.querySelector("#fb-detail, #review-overlay, #dayreview-overlay, #priming-overlay, .confirm-overlay, #qmenu, .tl-form, .fb-pop");
+  return !!document.querySelector("#fb-detail, #review-overlay, #dayreview-overlay, #priming-overlay, .confirm-overlay, #qmenu, .tl-form, .fb-pop, #ud-habit-edit");
 }
 
 /* ---------- pushing changes out ---------- */
